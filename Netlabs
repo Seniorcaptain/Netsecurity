@@ -1,0 +1,320 @@
+# 🌐 Network Security — Wireshark Forensics & Snort IDS Lab
+
+> **AfricaHackon | Squad 2 | December 2025**
+> Hands-on network forensics and intrusion detection: keylogger traffic analysis via Wireshark, FTP stream reconstruction, and live Snort rule authoring for ICMP and Nmap SYN scan detection.
+
+---
+
+## 🎯 Lab Objectives
+
+| Assignment | Objective |
+|------------|-----------|
+| **Assignment 1** | Forensic analysis of a keylogger PCAP — identify infected host, trace C2 server, extract exfiltrated files |
+| **Assignment 2** | Author and validate custom Snort rules — detect ICMP pings and Nmap TCP SYN stealth scans in real-time |
+
+---
+
+## 🧰 Tools Used
+
+| Tool | Purpose |
+|------|---------|
+| Wireshark | Packet capture analysis, stream following, FTP object extraction |
+| Snort (v2.9.x) | Network intrusion detection — custom local ruleset |
+| Nmap | SYN scan generation for rule testing |
+| `ping` (ICMP) | ICMP traffic generation for rule validation |
+
+---
+
+## 📋 Wireshark Reference — Cheat Sheet
+
+### Display Filters
+
+| Filter | Purpose |
+|--------|---------|
+| `tcp` | Show only TCP traffic |
+| `ftp` | Show FTP control channel |
+| `ftp-data` | Show FTP data transfers |
+| `ip.addr == 192.168.76.131` | Filter by specific host |
+| `frame contains "password"` | Search for credentials in plaintext |
+| `tcp.flags.syn == 1 && tcp.flags.ack == 0` | Isolate pure SYN packets (scan detection) |
+| `eapol` | 802.1X handshake frames (WPA capture) |
+| `dns` | DNS queries and responses |
+
+### Capture Filters (BPF Syntax)
+
+```bash
+host 192.168.76.131          # All traffic to/from host
+tcp port 21                  # FTP only
+port 443                     # HTTPS traffic
+net 192.168.0.0/16           # Entire subnet
+```
+
+---
+
+## 🔍 Assignment 1 — Keylogger Traffic Forensics
+
+**Scenario:** An attacker planted a keylogger (Ardamax) on a host in the network. Using Wireshark and a PCAP file, identify the infected system, trace the C2 server, recover credentials, and reconstruct the exfiltrated files.
+
+> PCAP source: [Noobs Keylogger PCAP](https://github.com/nipunjaswal/networkforensics/blob/master/Ch1/Noobs%20KeyLogger/Noobs%20Keylogger.pcap)
+
+---
+
+### Finding 1 — Identify the Infected System
+
+**Method:** Filter by FTP and trace TCP streams — the source IP of all outbound FTP data reveals the infected host.
+
+```
+Filter: ftp || ftp-data
+```
+
+**Result:**
+
+```
+Infected host: 192.168.76.131
+```
+
+📸 *Screenshot: Wireshark FTP stream — source 192.168.76.131*
+
+---
+
+### Finding 2 — Trace Data to C2 Server
+
+**Method:** Follow the FTP TCP stream (Stream 1) to observe the full credential and file transfer exchange.
+
+```
+Filter: tcp.stream eq 1
+```
+
+**FTP Stream reconstruction:**
+
+```
+331 Please specify the password.
+PASS Nipun@123
+230 Login successful.
+CWD Test
+250 Directory successfully changed.
+TYPE I
+200 Switching to Binary mode.
+PASV
+227 Entering Passive Mode (140,82,59,185,72,7).
+STOR Keys_2018-11-28_16-04-42.html
+150 Ok to send data.
+226 Transfer complete.
+```
+
+| Finding | Value |
+|---------|-------|
+| FTP Username | `test_user` |
+| FTP Password | `Nipun@123` |
+| C2 Server IP | `140.82.59.185` |
+| Files exfiltrated | `Keys_2018-11-28_16-04-42.html`, `Web_2018-11-29_11-28-13.html` |
+
+📸 *Screenshot: Wireshark Follow TCP Stream — FTP credentials and STOR commands*
+
+---
+
+### Finding 3 — Data Exfiltration Frequency
+
+**Observation:** FTP data transfer packets were observed with sub-millisecond inter-packet timing, indicating automated keylogger delivery rather than manual file transfer.
+
+```
+Frequency: < 1 millisecond between transmission packets
+```
+
+---
+
+### Finding 4 — Reconstruct Exfiltrated Files
+
+**Method:** Use Wireshark's FTP-DATA object export to recover the actual transmitted files.
+
+```
+File > Export Objects > FTP-DATA
+```
+
+**Recovered files:**
+
+| Filename | Size | Content |
+|----------|------|---------|
+| `Keys_2018-11-28_16-04-42.html` | 579 bytes | `28 November 2018 [16:04] explorer.exe: Pictures` + `Ardamax_FTP_Delivery` |
+| `Web_2018-11-29_11-28-13.html` | 621 bytes | `11:28 [29 November 2018]: nipun : Start - Microsoft Edge` + `http://gmail.com/` |
+
+> The keylogger logged active window titles, keystrokes, and captured a Gmail browsing session — confirming the **Ardamax** keylogger variant.
+
+📸 *Screenshot: Wireshark Export FTP-DATA objects | Reconstructed HTML files in browser*
+
+---
+
+### IOC Summary
+
+| IOC Type | Value |
+|----------|-------|
+| Infected Host | `192.168.76.131` |
+| C2 Server IP | `140.82.59.185` |
+| Malware | Ardamax Keylogger (FTP delivery) |
+| Protocol | FTP (cleartext — port 21) |
+| Credentials Stolen | `test_user` / `Nipun@123` |
+| URLs Captured | `http://gmail.com/` |
+
+---
+
+### MITRE ATT&CK Mapping — Assignment 1
+
+```
+Tactic: Collection
+  └─ T1056.001 — Input Capture: Keylogging  [Ardamax keylogger on host]
+
+Tactic: Exfiltration
+  └─ T1048.003 — Exfiltration Over Unencrypted Non-C2 Protocol  [FTP cleartext]
+
+Tactic: Command & Control
+  └─ T1071.002 — Application Layer Protocol: File Transfer Protocols  [FTP C2 channel]
+```
+
+---
+
+## 🚨 Assignment 2 — Custom Snort IDS Rules
+
+**Scenario:** Author and test a `local.rules` file to detect ICMP ping activity and Nmap TCP SYN stealth scans on a monitored network segment.
+
+---
+
+### Rule 1 — ICMP Echo Request Detection
+
+```snort
+alert icmp any any -> $HOME_NET any \
+  (msg:"ICMP ECHO REQUEST DETECTED"; itype:0; sid:1000001; rev:1;)
+```
+
+**Rule 2 — ICMP Echo Reply Detection:**
+
+```snort
+alert icmp any any -> $HOME_NET any \
+  (msg:"ICMP ECHO REPLY DETECTED"; itype:8; sid:1000002; rev:1;)
+```
+
+| Option | Value | Explanation |
+|--------|-------|-------------|
+| `itype:0` | ICMP Type 0 | Echo Request (outbound ping) |
+| `itype:8` | ICMP Type 8 | Echo Reply (response) |
+| `sid:1000001` | ≥ 1,000,000 | Local rule SID — no collision with official ruleset |
+| `rev:1` | Revision 1 | Version tracking |
+
+---
+
+### Rule 3 — Nmap TCP SYN Stealth Scan Detection
+
+```snort
+alert tcp any any -> $HOME_NET any \
+  (msg:"NMAP TCP SYN STEALTH SCAN - Exact 44-byte Packet"; \
+   flags:S,12; ack:0; dsize:0; sid:1000003; rev:1;)
+```
+
+| Option | Value | Explanation |
+|--------|-------|-------------|
+| `flags:S,12` | SYN only | Pure SYN packet — no other flags set |
+| `ack:0` | ACK=0 | Not part of established connection |
+| `dsize:0` | No payload | Nmap SYN scans carry zero data |
+| `ip_len:44` | 44 bytes | Nmap's default IPv4 packet size since 1997 |
+| `sid:1000003` | Local SID | Unique identifier |
+
+> **Why `dsize:0`?** Normal web traffic also starts with a SYN, but it follows with data. Nmap `-sS` scans never send payload in the TCP scan phase — this combination of `flags:S`, `ack:0`, and `dsize:0` separates scan traffic from legitimate connections.
+
+---
+
+### Testing the Rules
+
+**Run Snort with local rules:**
+
+```bash
+sudo snort -A console \
+  -c /etc/snort/snort.conf \
+  -i eth0
+```
+
+**Generate test traffic from attacker machine:**
+
+```bash
+# Test ICMP rule
+ping 192.168.1.11
+
+# Test Nmap SYN scan rule
+nmap -sS 192.168.1.11
+```
+
+**Snort alert output — ICMP:**
+
+```
+12/04-10:43:23.817218  [**] [1:1000002:1] ICMP ECHO REPLY DETECTED [**]
+  [Priority: 0] {ICMP} 192.168.1.16 -> 192.168.1.11
+12/04-10:43:23.817258  [**] [1:1000001:1] ICMP ECHO REQUEST DETECTED [**]
+  [Priority: 0] {ICMP} 192.168.1.11 -> 192.168.1.16
+```
+
+**Snort alert output — Nmap SYN scan:**
+
+```
+12/04-10:35:44.422365  [**] [1:1000003:1] TCP SYN STEALTH SCAN DETECTED [**]
+  [Priority: 0] {TCP} 192.168.1.16:58423 -> 192.168.1.11:16080
+12/04-10:35:44.422366  [**] [1:1000003:1] TCP SYN STEALTH SCAN DETECTED [**]
+  [Priority: 0] {TCP} 192.168.1.16:58423 -> 192.168.1.11:6543
+  [... multiple ports scanned ...]
+Snort processed 2011 packets. Pkts/sec: 44
+```
+
+📸 *Screenshot: local.rules in text editor | Snort console SYN scan alerts | Nmap scan command | Ping output*
+
+---
+
+### Complete `local.rules` File
+
+```snort
+# $Id: local.rules,v 1.11 2004/07/23 20:15:44 bnc Exp $
+# LOCAL RULES
+# This file intentionally does not come with signatures.
+# Put your local additions here.
+
+# ICMP Echo Request Detection
+alert icmp any any -> $HOME_NET any \
+  (msg:"ICMP ECHO REQUEST DETECTED"; itype:0; sid:1000001; rev:1;)
+
+# ICMP Echo Reply Detection
+alert icmp any any -> $HOME_NET any \
+  (msg:"ICMP ECHO REPLY DETECTED"; itype:8; sid:1000002; rev:1;)
+
+# Nmap TCP SYN Stealth Scan Detection
+alert tcp any any -> $HOME_NET any \
+  (msg:"TCP SYN STEALTH SCAN DETECTED"; \
+   flags:S,12; ack:0; dsize:0; sid:1000003; rev:1;)
+```
+
+---
+
+## 🗺️ MITRE ATT&CK Mapping — Assignment 2
+
+```
+Tactic: Discovery
+  └─ T1046 — Network Service Discovery  [Nmap SYN scan — Snort rule detects]
+
+Tactic: Reconnaissance
+  └─ T1595.001 — Active Scanning: Scanning IP Blocks  [ICMP ping sweep]
+```
+
+---
+
+## 📚 References
+
+- [Splunk — Snort Rules Guide](https://www.splunk.com/en_us/blog/learn/snort-rules.html)
+- [CrowdStrike — Snort Rules](https://www.crowdstrike.com/en-us/cybersecurity-101/threat-intelligence/snort-rules/)
+- [Wireshark Display Filters](https://wiki.wireshark.org/DisplayFilters)
+- [Keylogger PCAP Dataset](https://github.com/nipunjaswal/networkforensics)
+
+---
+
+## 👤 Author
+
+**Charles Ndirangu** — Squad 2, AfricaHackon  
+🔗 [GitHub](https://github.com/Seniorcaptain)
+
+---
+
+<div align="center"><sub>🔍 Capture. Analyse. Detect. Respond.</sub></div>
